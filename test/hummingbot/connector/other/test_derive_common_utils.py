@@ -103,9 +103,10 @@ def test_signed_action_to_json(signed_action):
 
 def test_signed_action_sign_and_validate(signed_action):
     private_key = "0x4c0883a69102937d6231471b5dbb6204fe512961708279ca6f297d6b50ab8148"  # noqa: mock
+    signer_account = Web3().eth.account.from_key(private_key)
 
-    # Generate signature
-    signature = signed_action.sign(private_key)
+    # Generate signature using secure Account object
+    signature = signed_action.sign(signer_account)
 
     # Convert signature to hex if it's in bytes
     if isinstance(signature, bytes):
@@ -134,4 +135,48 @@ def test_signed_action_sign_and_validate(signed_action):
     assert recovered_signer.lower() == signed_action.signer.lower()
 
     # Run validate_signature() to ensure it works
+    signed_action.validate_signature()
+
+
+def test_signed_action_rejects_invalid_input_types(signed_action):
+    """Test that the sign method rejects invalid input types for security."""
+    with pytest.raises(TypeError):
+        signed_action.sign("invalid_string_key")  # String should be rejected
+    
+    with pytest.raises(TypeError):
+        signed_action.sign(123)  # Integer should be rejected
+    
+    with pytest.raises(TypeError):
+        signed_action.sign(None)  # None should be rejected
+
+
+def test_signed_action_rejects_address_only_account(signed_action):
+    """Test that the sign method rejects address-only accounts."""
+    # Create a mock account object that has address but no key
+    class MockAddressOnlyAccount:
+        def __init__(self):
+            self.address = "0x3F5CE5FBFe3E9af3971dD833D26BA9b5C936F0bE"
+            self.key = None
+    
+    mock_account = MockAddressOnlyAccount()
+    
+    with pytest.raises(ValueError, match="Account object must have a private key to sign"):
+        signed_action.sign(mock_account)
+
+
+def test_signed_action_secure_account_object_usage(signed_action):
+    """Test that the sign method works securely with proper Account objects."""
+    private_key = "0x4c0883a69102937d6231471b5dbb6204fe512961708279ca6f297d6b50ab8148"  # noqa: mock
+    signer_account = Web3().eth.account.from_key(private_key)
+    
+    # Should work without issues
+    signature = signed_action.sign(signer_account)
+    assert isinstance(signature, str)
+    assert signature.startswith("0x")
+    assert len(signature) == 132  # 0x + 130 hex characters for signature
+    
+    # Verify the signature was properly set
+    assert signed_action.signature == signature
+    
+    # Should be able to validate the signature
     signed_action.validate_signature()

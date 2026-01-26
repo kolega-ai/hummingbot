@@ -116,7 +116,7 @@ class DerivePerpetualAuth(AuthBase):
             ACTION_TYPEHASH=action_typehash,  # from Protocol Constants table in docs.derive_perpetual.xyz
         )
         try:
-            action.sign(self.session_key_wallet.key)
+            action.sign(self.session_key_wallet)
         except Exception as e:
             raise Exception(f"Error signing action: {e}")
 

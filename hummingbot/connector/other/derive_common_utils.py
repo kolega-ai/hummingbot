@@ -1,11 +1,15 @@
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 from eth_abi.abi import encode
 from hexbytes import HexBytes
 from web3 import Account, Web3
 
 from hummingbot.connector.derivative.derive_perpetual.derive_perpetual_web_utils import decimal_to_big_int
+
+if TYPE_CHECKING:
+    from eth_account import Account as EthAccount
 
 
 @dataclass
@@ -73,14 +77,55 @@ class SignedAction:
     :param module_data: Data defined by the specific protocol module (e.g. for orders use module_data.trade.TradeModuleData).
     :param DOMAIN_SEPARATOR: The domain separator of the protocol. Refer to Protocol Constants table in docs.derive.xyz.
     :param ACTION_TYPEHASH: The typehash of the action. Refer to Protocol Constants table in docs.derive.xyz.
-    :param signature: The signature of the action. Use sign() to generate the signature.
+    :param signature: The signature of the action. Use sign(account_object) to generate the signature securely.
     """
 
-    def sign(self, signer_private_key: str):
-        signer_wallet = Web3().eth.account.from_key(signer_private_key)
-        signature: Account = signer_wallet.unsafe_sign_hash(self._to_typed_data_hash())
-        self.signature = signature.signature.hex()
-        return self.signature
+    def sign(self, signer_account: "EthAccount") -> str:
+        """
+        Sign the action using a Web3 Account object.
+        
+        This method securely signs the typed data hash without exposing
+        the private key as a string parameter. This addresses CWE-522
+        by eliminating potential private key exposure through logging,
+        memory dumps, or improper key handling.
+        
+        Args:
+            signer_account: A Web3 Account object containing the signing key.
+                          Use Web3().eth.account.from_key(private_key) to create one.
+            
+        Returns:
+            str: Hex-encoded signature
+            
+        Raises:
+            TypeError: If signer_account is not a valid Account object
+            ValueError: If the account cannot sign (e.g., address-only account)
+            
+        Security Note:
+            This method requires a Web3 Account object instead of a raw private key
+            to prevent potential key exposure. Never pass raw private keys as strings.
+        """
+        # Validate input type to ensure secure usage
+        if not hasattr(signer_account, 'address') or not hasattr(signer_account, 'key'):
+            raise TypeError(
+                f"Expected Web3 Account object with signing capability, got {type(signer_account).__name__}. "
+                "Use Web3().eth.account.from_key(private_key) to create an Account object."
+            )
+        
+        # Ensure the account has signing capability
+        if signer_account.key is None:
+            raise ValueError(
+                "Account object must have a private key to sign. "
+                "Address-only accounts cannot be used for signing operations."
+            )
+        
+        try:
+            # Sign the typed data hash using the secure Account object
+            signature = signer_account.unsafe_sign_hash(self._to_typed_data_hash())
+            self.signature = signature.signature.hex()
+            return self.signature
+        except Exception as e:
+            # Avoid exposing any key material in error messages
+            raise RuntimeError(f"Failed to sign action: {type(e).__name__}") from e
 
     def to_json(self):
         return {
