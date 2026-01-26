@@ -4,8 +4,9 @@ import itertools as it
 import logging
 import re
 import time
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Set, Union, cast
+from enum import Enum
 
 from hummingbot.client.config.client_config_map import GatewayConfigMap
 from hummingbot.connector.budget_checker import BudgetChecker
@@ -24,8 +25,35 @@ from hummingbot.core.utils.async_utils import safe_ensure_future, safe_gather
 from hummingbot.core.utils.tracking_nonce import get_tracking_nonce
 from hummingbot.logger import HummingbotLogger
 
+try:
+    import aiohttp
+except ImportError:
+    aiohttp = None
+
 s_logger = None
 s_decimal_0 = Decimal("0")
+
+
+class BalanceUpdateError(Exception):
+    """Base exception for balance update errors"""
+    pass
+
+
+class TransientBalanceUpdateError(BalanceUpdateError):
+    """Errors that may be resolved by retrying"""
+    pass
+
+
+class PermanentBalanceUpdateError(BalanceUpdateError):
+    """Errors that should not be retried"""
+    pass
+
+
+class BalanceUpdateStatus(Enum):
+    """Status of balance update operations"""
+    HEALTHY = "healthy"
+    DEGRADED = "degraded" 
+    FAILED = "failed"
 
 
 class GatewayBase(ConnectorBase):
@@ -106,6 +134,13 @@ class GatewayBase(ConnectorBase):
         self._amount_quantum_dict = {}
         self._token_data = {}  # Store complete token information
         self._allowances = {}
+        
+        # Balance update tracking for enhanced error handling
+        self._balance_update_status: Dict[str, BalanceUpdateStatus] = {}
+        self._balance_update_failures: Dict[str, int] = {}
+        self._stale_balance_currencies: Set[str] = set()
+        self._max_balance_update_retries = 3
+        self._balance_update_retry_delay = 1.0  # Base delay in seconds
 
     @classmethod
     def logger(cls) -> HummingbotLogger:
@@ -420,7 +455,7 @@ class GatewayBase(ConnectorBase):
 
     async def update_balances(self, on_interval: bool = False):
         """
-        Calls Solana API to update total and available balances.
+        Update account balances with improved error handling.
         """
         if self._native_currency is None:
             await self.get_chain_info()
@@ -429,24 +464,43 @@ class GatewayBase(ConnectorBase):
         if not on_interval or (current_tick - last_tick) > self.UPDATE_BALANCE_INTERVAL:
             self._last_balance_poll_timestamp = current_tick
             local_asset_names = set(self._account_balances.keys())
-            remote_asset_names = set()
             token_list = list(self._tokens)
             if self._native_currency:
                 token_list.append(self._native_currency)
-            resp_json: Dict[str, Any] = await self._get_gateway_instance().get_balances(
-                chain=self.chain,
-                network=self.network,
-                address=self.address,
-                token_symbols=token_list
-            )
-            for token, bal in resp_json["balances"].items():
-                self._account_available_balances[token] = Decimal(str(bal))
-                self._account_balances[token] = Decimal(str(bal))
-                remote_asset_names.add(token)
-            asset_names_to_remove = local_asset_names.difference(remote_asset_names)
+            
+            # Track overall update success
+            failed_currencies = []
+            successful_currencies = set()
+            
+            # Update balances for each token individually with proper error handling
+            for token in token_list:
+                success = await self._update_single_balance(token)
+                if success:
+                    successful_currencies.add(token)
+                else:
+                    failed_currencies.append(token)
+            
+            # Clean up balances for tokens that are no longer tracked
+            asset_names_to_remove = local_asset_names.difference(successful_currencies)
             for asset_name in asset_names_to_remove:
-                del self._account_available_balances[asset_name]
-                del self._account_balances[asset_name]
+                if asset_name not in self._stale_balance_currencies:  # Don't remove stale balances
+                    del self._account_available_balances[asset_name]
+                    del self._account_balances[asset_name]
+            
+            # Log summary if there were failures
+            if failed_currencies:
+                self.logger().warning(
+                    f"Failed to update balances for {len(failed_currencies)} currencies: {', '.join(failed_currencies)}"
+                )
+                
+                # Check if too many currencies are failing
+                failure_ratio = len(failed_currencies) / len(token_list) if token_list else 0
+                if failure_ratio > 0.5:  # More than 50% failure rate
+                    self.logger().critical(
+                        f"High balance update failure rate: {failure_ratio:.1%}. "
+                        f"System health may be compromised."
+                    )
+            
             self._in_flight_orders_snapshot = {k: copy.copy(v) for k, v in self._order_tracker.all_orders.items()}
             self._in_flight_orders_snapshot_timestamp = self.current_timestamp
 
@@ -732,13 +786,16 @@ class GatewayBase(ConnectorBase):
 
         return self._account_balances.get(currency, s_decimal_0)
 
-    async def _update_single_balance(self, currency: str):
+    async def _update_single_balance(self, currency: str, retry_count: int = 0) -> bool:
         """
-        Update balance for a single currency.
+        Update balance for a single currency with proper error handling and retry logic.
 
         :param currency: The currency (token) to update
+        :param retry_count: Current retry attempt number
+        :return: True if balance was successfully updated, False otherwise
         """
         try:
+            # Make the API call
             resp_json: Dict[str, Any] = await self._get_gateway_instance().get_balances(
                 chain=self.chain,
                 network=self.network,
@@ -746,13 +803,182 @@ class GatewayBase(ConnectorBase):
                 token_symbols=[currency]
             )
 
-            if "balances" in resp_json and currency in resp_json["balances"]:
-                balance = Decimal(str(resp_json["balances"][currency]))
-                self._account_available_balances[currency] = balance
-                self._account_balances[currency] = balance
-                self.logger().debug(f"Updated balance for {currency}: {balance}")
+            # Validate response structure
+            if not isinstance(resp_json, dict):
+                raise PermanentBalanceUpdateError(
+                    f"Invalid response type: expected dict, got {type(resp_json).__name__}"
+                )
+            
+            if "balances" not in resp_json:
+                raise PermanentBalanceUpdateError("Missing 'balances' field in response")
+            
+            if currency not in resp_json["balances"]:
+                raise PermanentBalanceUpdateError(f"Currency {currency} not found in response")
+
+            # Parse and validate balance value
+            try:
+                balance_str = resp_json["balances"][currency]
+                if balance_str is None:
+                    raise PermanentBalanceUpdateError(f"Null balance value for {currency}")
+                
+                balance = Decimal(str(balance_str))
+                
+                # Validate balance is non-negative
+                if balance < 0:
+                    raise PermanentBalanceUpdateError(f"Negative balance {balance} for {currency}")
+                
+            except (InvalidOperation, ValueError) as e:
+                raise PermanentBalanceUpdateError(
+                    f"Invalid balance format for {currency}: {balance_str}"
+                ) from e
+
+            # Update balances
+            self._account_available_balances[currency] = balance
+            self._account_balances[currency] = balance
+            
+            # Update status tracking
+            self._balance_update_status[currency] = BalanceUpdateStatus.HEALTHY
+            self._balance_update_failures[currency] = 0
+            self._stale_balance_currencies.discard(currency)
+            
+            self.logger().debug(f"Successfully updated balance for {currency}: {balance}")
+            return True
+
+        except (asyncio.TimeoutError,) as e:
+            # Network-related errors - these are transient
+            return await self._handle_transient_balance_error(
+                currency, 
+                f"Network error updating balance for {currency}: {str(e)}",
+                retry_count
+            )
         except Exception as e:
-            self.logger().error(f"Error updating balance for {currency}: {str(e)}", exc_info=True)
+            # Handle aiohttp errors if available
+            if aiohttp and isinstance(e, aiohttp.ClientError):
+                return await self._handle_transient_balance_error(
+                    currency, 
+                    f"HTTP client error updating balance for {currency}: {str(e)}",
+                    retry_count
+                )
+        
+            if isinstance(e, PermanentBalanceUpdateError):
+                # Permanent errors - don't retry
+                return self._handle_permanent_balance_error(
+                    currency,
+                    f"Permanent error updating balance for {currency}: {str(e)}"
+                )
+            else:
+                # Unexpected errors - treat as transient but log with full stack trace
+                self.logger().error(
+                    f"Unexpected error updating balance for {currency}: {str(e)}", 
+                    exc_info=True
+                )
+                return await self._handle_transient_balance_error(
+                    currency,
+                    f"Unexpected error updating balance for {currency}: {str(e)}",
+                    retry_count
+                )
+
+    async def _handle_transient_balance_error(
+        self, 
+        currency: str, 
+        error_msg: str, 
+        retry_count: int
+    ) -> bool:
+        """
+        Handle transient errors with retry logic.
+        
+        :param currency: The currency that failed to update
+        :param error_msg: Error message to log
+        :param retry_count: Current retry attempt
+        :return: True if retry succeeded, False otherwise
+        """
+        if retry_count < self._max_balance_update_retries:
+            # Calculate exponential backoff delay
+            delay = self._balance_update_retry_delay * (2 ** retry_count)
+            
+            self.logger().warning(
+                f"{error_msg}. Retrying in {delay}s (attempt {retry_count + 1}/{self._max_balance_update_retries})"
+            )
+            
+            await asyncio.sleep(delay)
+            return await self._update_single_balance(currency, retry_count + 1)
+        
+        else:
+            # Max retries exceeded
+            self._balance_update_failures[currency] = self._balance_update_failures.get(currency, 0) + 1
+            self._balance_update_status[currency] = BalanceUpdateStatus.FAILED
+            self._stale_balance_currencies.add(currency)
+            
+            self.logger().error(
+                f"{error_msg}. Max retries ({self._max_balance_update_retries}) exceeded. "
+                f"Balance for {currency} may be stale."
+            )
+            
+            # Check if this currency has failed multiple times
+            if self._balance_update_failures[currency] >= 3:
+                self.logger().critical(
+                    f"Balance update for {currency} has failed {self._balance_update_failures[currency]} times. "
+                    f"Trading operations may be affected."
+                )
+                # Potentially trigger a system-wide alert
+                self._trigger_balance_update_alert(currency)
+            
+            return False
+
+    def _handle_permanent_balance_error(self, currency: str, error_msg: str) -> bool:
+        """
+        Handle permanent errors that should not be retried.
+        
+        :param currency: The currency that failed to update
+        :param error_msg: Error message to log
+        :return: Always returns False
+        """
+        self._balance_update_status[currency] = BalanceUpdateStatus.FAILED
+        self._stale_balance_currencies.add(currency)
+        
+        self.logger().error(error_msg)
+        self.logger().critical(
+            f"Permanent balance update failure for {currency}. "
+            f"Manual intervention may be required."
+        )
+        
+        # Trigger immediate alert
+        self._trigger_balance_update_alert(currency)
+        
+        return False
+
+    def _trigger_balance_update_alert(self, currency: str):
+        """
+        Trigger an alert for critical balance update failures.
+        
+        :param currency: The currency with update failures
+        """
+        # This could integrate with monitoring systems, send notifications, etc.
+        # For now, we'll emit a critical log that monitoring systems can react to
+        self.logger().critical(
+            f"BALANCE_UPDATE_CRITICAL_FAILURE: {self.name} - Currency: {currency}, "
+            f"Status: {self._balance_update_status.get(currency, BalanceUpdateStatus.FAILED).value}, "
+            f"Failures: {self._balance_update_failures.get(currency, 0)}, "
+            f"Timestamp: {self.current_timestamp}"
+        )
+
+    def is_balance_stale(self, currency: str) -> bool:
+        """
+        Check if balance data for a currency is potentially stale.
+        
+        :param currency: The currency to check
+        :return: True if balance may be stale
+        """
+        return currency in self._stale_balance_currencies
+
+    def get_balance_update_status(self, currency: str) -> BalanceUpdateStatus:
+        """
+        Get the current balance update status for a currency.
+        
+        :param currency: The currency to check
+        :return: The balance update status
+        """
+        return self._balance_update_status.get(currency, BalanceUpdateStatus.HEALTHY)
 
     async def approve_token(self, token_symbol: str, spender: Optional[str] = None, amount: Optional[Decimal] = None) -> str:
         """
