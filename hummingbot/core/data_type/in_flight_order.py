@@ -254,18 +254,44 @@ class InFlightOrder:
 
         return order
 
-    def to_json(self) -> Dict[str, Any]:
+    def to_json(self, exposure_level: Optional["OrderDataExposureLevel"] = None) -> Dict[str, Any]:
         """
-        Returns this InFlightOrder as a JSON object.
-        :return: JSON object
+        Returns this InFlightOrder as a JSON object with configurable data exposure.
+        
+        Args:
+            exposure_level: Level of data exposure. If None, defaults to FULL 
+                          for backward compatibility.
+        
+        Returns:
+            Dictionary representation of the order with appropriate field filtering
+            and data masking based on the specified exposure level.
+            
+        Security Note:
+            Different exposure levels provide varying degrees of data protection:
+            - MINIMAL: Only non-sensitive identifiers and status
+            - MONITORING: Safe data for remote monitoring (sensitive values masked)
+            - OPERATIONAL: Full data needed for trading operations
+            - FULL: Complete data (current default behavior)
         """
-        return {
+        # Import here to avoid circular imports
+        from .order_data_exposure import (
+            OrderDataExposureLevel, 
+            OrderDataExposureConfig,
+            apply_data_masking
+        )
+        
+        # Default to FULL for backward compatibility
+        if exposure_level is None:
+            exposure_level = OrderDataExposureLevel.FULL
+        
+        # Build complete data structure
+        full_data = {
             "client_order_id": self.client_order_id,
             "exchange_order_id": self.exchange_order_id,
             "trading_pair": self.trading_pair,
             "order_type": self.order_type.name,
             "trade_type": self.trade_type.name,
-            "price": str(self.price),
+            "price": str(self.price) if self.price is not None else None,
             "amount": str(self.amount),
             "executed_amount_base": str(self.executed_amount_base),
             "executed_amount_quote": str(self.executed_amount_quote),
@@ -278,6 +304,70 @@ class InFlightOrder:
             "cumulative_fee_paid_base": float(self.cumulative_fee_paid(self.base_asset)),
             "cumulative_fee_paid_quote": float(self.cumulative_fee_paid(self.quote_asset)),
         }
+        
+        # For FULL exposure level, return everything without filtering
+        if exposure_level == OrderDataExposureLevel.FULL:
+            return full_data
+        
+        # Get allowed fields for this exposure level
+        allowed_fields = OrderDataExposureConfig.get_allowed_fields(exposure_level)
+        
+        # Build filtered and protected result
+        result = {}
+        for field, value in full_data.items():
+            if field in allowed_fields:
+                # Apply appropriate data protection (masking/hashing)
+                protected_value = apply_data_masking(value, field, exposure_level)
+                result[field] = protected_value
+        
+        # Handle order fills specially if allowed
+        if "order_fills" in allowed_fields and self.order_fills:
+            result["order_fills"] = self._serialize_order_fills(exposure_level)
+        
+        return result
+
+    def _serialize_order_fills(self, exposure_level: "OrderDataExposureLevel") -> Dict[str, Dict[str, Any]]:
+        """
+        Serialize order fills based on exposure level.
+        
+        Args:
+            exposure_level: Current exposure level
+            
+        Returns:
+            Dictionary of serialized order fills with appropriate data protection
+        """
+        # Import here to avoid circular imports
+        from .order_data_exposure import OrderDataExposureLevel, apply_data_masking
+        
+        if not self.order_fills:
+            return {}
+            
+        result = {}
+        for key, fill in self.order_fills.items():
+            if exposure_level == OrderDataExposureLevel.OPERATIONAL or exposure_level == OrderDataExposureLevel.FULL:
+                # For operational/full access, include complete fill data
+                result[key] = fill.to_json()
+            else:
+                # For monitoring/minimal, provide masked fill data
+                fill_data = fill.to_json()
+                
+                # Apply masking to sensitive fill fields
+                if "fill_price" in fill_data:
+                    fill_data["fill_price"] = apply_data_masking(
+                        fill_data["fill_price"], "fill_price", exposure_level
+                    )
+                if "fill_base_amount" in fill_data:
+                    fill_data["fill_base_amount"] = apply_data_masking(
+                        fill_data["fill_base_amount"], "fill_base_amount", exposure_level
+                    )
+                if "fill_quote_amount" in fill_data:
+                    fill_data["fill_quote_amount"] = apply_data_masking(
+                        fill_data["fill_quote_amount"], "fill_quote_amount", exposure_level
+                    )
+                    
+                result[key] = fill_data
+                
+        return result
 
     def to_limit_order(self) -> LimitOrder:
         """
