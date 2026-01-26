@@ -1,4 +1,6 @@
 import asyncio
+import concurrent.futures
+import threading
 import time
 from decimal import Decimal
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
@@ -6,7 +8,10 @@ from typing import Awaitable
 from unittest.mock import patch
 
 from hummingbot.connector.derivative.dydx_v4_perpetual import dydx_v4_perpetual_constants as CONSTANTS
-from hummingbot.connector.derivative.dydx_v4_perpetual.data_sources.dydx_v4_data_source import DydxPerpetualV4Client
+from hummingbot.connector.derivative.dydx_v4_perpetual.data_sources.dydx_v4_data_source import (
+    AtomicSequenceGenerator, 
+    DydxPerpetualV4Client
+)
 from hummingbot.connector.derivative.dydx_v4_perpetual.dydx_v4_perpetual_derivative import DydxV4PerpetualDerivative
 
 
@@ -111,3 +116,153 @@ class DydxPerpetualV4ClientTests(IsolatedAsyncioWrapperTestCase):
                 self.exchange
             )
             self.assertEqual(str(e.exception), "Mnemonic words count is not valid (0)")
+
+    def test_atomic_sequence_generator_basic(self):
+        """Test basic functionality of AtomicSequenceGenerator."""
+        generator = AtomicSequenceGenerator(10)
+        
+        # Test initial sequence generation
+        self.assertEqual(generator.next(), 10)
+        self.assertEqual(generator.next(), 11)
+        self.assertEqual(generator.next(), 12)
+        
+        # Test current value retrieval
+        self.assertEqual(generator.get_current(), 13)
+        
+        # Test set value
+        generator.set_value(100)
+        self.assertEqual(generator.next(), 100)
+        self.assertEqual(generator.get_current(), 101)
+
+    def test_atomic_sequence_generator_thread_safety(self):
+        """Test thread safety of AtomicSequenceGenerator."""
+        generator = AtomicSequenceGenerator(0)
+        num_threads = 10
+        operations_per_thread = 1000
+        sequences = []
+        sequences_lock = threading.Lock()
+        
+        def worker():
+            thread_sequences = []
+            for _ in range(operations_per_thread):
+                seq = generator.next()
+                thread_sequences.append(seq)
+            
+            with sequences_lock:
+                sequences.extend(thread_sequences)
+        
+        # Create and start threads
+        threads = []
+        for _ in range(num_threads):
+            thread = threading.Thread(target=worker)
+            threads.append(thread)
+            thread.start()
+        
+        # Wait for all threads to complete
+        for thread in threads:
+            thread.join()
+        
+        # Verify results
+        expected_count = num_threads * operations_per_thread
+        self.assertEqual(len(sequences), expected_count)
+        
+        # Check for duplicates - should have none
+        unique_sequences = set(sequences)
+        self.assertEqual(len(unique_sequences), expected_count)
+        
+        # Verify range is correct (0 to expected_count - 1)
+        self.assertEqual(min(sequences), 0)
+        self.assertEqual(max(sequences), expected_count - 1)
+
+    def test_get_sequence_thread_safety(self):
+        """Test that get_sequence method is thread-safe."""
+        # Create a separate client instance for this test
+        test_client = DydxPerpetualV4Client(
+            self.secret_phrase,
+            self._dydx_v4_chain_address,
+            self.exchange
+        )
+        
+        num_threads = 5
+        operations_per_thread = 500
+        sequences = []
+        sequences_lock = threading.Lock()
+        
+        def worker():
+            thread_sequences = []
+            for _ in range(operations_per_thread):
+                seq = test_client.get_sequence()
+                thread_sequences.append(seq)
+            
+            with sequences_lock:
+                sequences.extend(thread_sequences)
+        
+        # Create and start threads
+        threads = []
+        for _ in range(num_threads):
+            thread = threading.Thread(target=worker)
+            threads.append(thread)
+            thread.start()
+        
+        # Wait for all threads to complete
+        for thread in threads:
+            thread.join()
+        
+        # Verify results
+        expected_count = num_threads * operations_per_thread
+        self.assertEqual(len(sequences), expected_count)
+        
+        # Check for duplicates - should have none
+        unique_sequences = set(sequences)
+        self.assertEqual(len(unique_sequences), expected_count, 
+                        f"Found {len(sequences) - len(unique_sequences)} duplicate sequences!")
+        
+        # Verify range is correct (0 to expected_count - 1)
+        self.assertEqual(min(sequences), 0)
+        self.assertEqual(max(sequences), expected_count - 1)
+
+    def test_get_sequence_atomic_operation(self):
+        """Test that get_sequence performs atomic read-modify-write operations."""
+        # This test uses concurrent.futures to simulate high concurrency
+        test_client = DydxPerpetualV4Client(
+            self.secret_phrase,
+            self._dydx_v4_chain_address,
+            self.exchange
+        )
+        
+        def get_sequence_wrapper():
+            return test_client.get_sequence()
+        
+        # Use ThreadPoolExecutor to create high concurrency
+        with concurrent.futures.ThreadPoolExecutor(max_workers=20) as executor:
+            # Submit 1000 concurrent sequence requests
+            futures = [executor.submit(get_sequence_wrapper) for _ in range(1000)]
+            
+            # Collect all results
+            sequences = [future.result() for future in concurrent.futures.as_completed(futures)]
+        
+        # Verify no duplicates
+        self.assertEqual(len(sequences), 1000)
+        self.assertEqual(len(set(sequences)), 1000, "Detected duplicate sequences in concurrent execution!")
+        
+        # Verify sequential nature
+        sequences.sort()
+        expected_sequences = list(range(1000))
+        self.assertEqual(sequences, expected_sequences)
+
+    async def test_sequence_initialization_from_blockchain(self):
+        """Test that sequence is properly initialized from blockchain account query."""
+        # Mock the account query response
+        with patch.object(self.v4_client, 'query_account') as mock_query:
+            mock_query.return_value = (12345, 98765)  # (sequence, account_number)
+            
+            # Initialize the trading account
+            await self.v4_client.initialize_trading_account()
+            
+            # Verify sequence starts from blockchain value
+            first_sequence = self.v4_client.get_sequence()
+            self.assertEqual(first_sequence, 12345)
+            
+            # Verify next sequence is incremented
+            second_sequence = self.v4_client.get_sequence()
+            self.assertEqual(second_sequence, 12346)

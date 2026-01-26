@@ -1,5 +1,6 @@
 from asyncio import Lock
 from datetime import datetime, timedelta
+from threading import Lock as ThreadingLock
 from typing import Optional, Tuple
 
 import certifi
@@ -24,6 +25,31 @@ from hummingbot.connector.derivative.dydx_v4_perpetual.data_sources.keypairs imp
 from hummingbot.connector.derivative.dydx_v4_perpetual.data_sources.tx import SigningCfg, Transaction
 
 
+class AtomicSequenceGenerator:
+    """Thread-safe atomic sequence generator for transaction ordering."""
+    
+    def __init__(self, initial: int = 0):
+        self._value = initial
+        self._lock = ThreadingLock()
+    
+    def next(self) -> int:
+        """Get next sequence number atomically."""
+        with self._lock:
+            current = self._value
+            self._value += 1
+            return current
+    
+    def get_current(self) -> int:
+        """Get current sequence value without incrementing."""
+        with self._lock:
+            return self._value
+    
+    def set_value(self, value: int) -> None:
+        """Set sequence to specific value (used during initialization)."""
+        with self._lock:
+            self._value = value
+
+
 class DydxPerpetualV4Client:
 
     def __init__(
@@ -39,7 +65,7 @@ class DydxPerpetualV4Client:
         self._subaccount_num = subaccount_num
         self.transaction_lock = Lock()
         self.number = 0
-        self.sequence = 0
+        self.sequence_generator = AtomicSequenceGenerator(0)
         self._is_trading_account_initialized = False
 
         with open(certifi.where(), "rb") as f:
@@ -91,9 +117,8 @@ class DydxPerpetualV4Client:
         return int(future.timestamp())
 
     def get_sequence(self):
-        current_seq = self.sequence
-        self.sequence += 1
-        return current_seq
+        """Get next transaction sequence number using thread-safe atomic operation."""
+        return self.sequence_generator.next()
 
     def get_number(self):
         return self.number
@@ -253,7 +278,8 @@ class DydxPerpetualV4Client:
         if not response.account.Is(BaseAccount.DESCRIPTOR):
             raise RuntimeError("Unexpected account type returned from query")
         response.account.Unpack(account)
-        self.sequence = account.sequence
+        # Initialize the atomic sequence generator with the current blockchain sequence
+        self.sequence_generator.set_value(account.sequence)
         self.number = account.account_number
         return account.sequence, account.account_number
 
