@@ -111,7 +111,7 @@ class BollingerV2Controller(DirectionalTradingControllerBase):
         # Debug
         # We skip the last row which is live candle
         with pd.option_context('display.max_rows', None, 'display.max_columns', None, 'display.width', None):
-            self.logger().info(df.head(-1).tail(15))
+            self.logger().debug(df.head(-1).tail(15))
 
         # Update processed data
         self.processed_data["signal"] = df["signal"].iloc[-1]
