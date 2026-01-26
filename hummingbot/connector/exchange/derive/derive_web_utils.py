@@ -1,5 +1,5 @@
 # from dataclasses import dataclass
-import random
+import secrets
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Callable, Dict, Optional
@@ -112,16 +112,16 @@ def decimal_to_big_int(value: Decimal) -> int:
     return result_value
 
 
-def get_action_nonce(nonce_iter: int = 0) -> int:
+def get_action_nonce(nonce_iter: Optional[int] = None) -> int:
     """
     Used to generate a unique nonce to prevent replay attacks on-chain.
 
-    Uses the current UTC timestamp in milliseconds and a random number up to 3 digits.
+    Uses the current UTC timestamp in milliseconds and a cryptographically secure random number up to 3 digits.
 
-    :param nonce_iter: allows to enter a specific number between 0 and 999 unless. If None is passed a random number is chosen
+    :param nonce_iter: allows to enter a specific number between 0 and 999. If None is passed (default), a cryptographically secure random number is chosen
     """
     if nonce_iter is None:
-        nonce_iter = random.randint(0, 999)
+        nonce_iter = secrets.randbelow(1000)  # generates 0-999 inclusive, cryptographically secure
     return int(str(utc_now_ms()) + str(nonce_iter))
 
 
