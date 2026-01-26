@@ -468,6 +468,20 @@ class MQTTMarketEventForwarder:
             elif isinstance(val, AddedToCostTradeFee):
                 event_data[key] = val.to_json()
                 self._make_event_payload(event_data[key])
+            elif hasattr(val, 'to_json') and hasattr(val, '__class__'):
+                # Check if this is an InFlightOrder or similar sensitive object
+                class_name = val.__class__.__name__
+                if 'InFlightOrder' in class_name or 'Order' in class_name:
+                    # Import here to avoid circular dependency
+                    try:
+                        from hummingbot.core.data_type.order_data_exposure import OrderDataExposureLevel
+                        # Use MONITORING level for MQTT transmission to mask sensitive data
+                        event_data[key] = val.to_json(exposure_level=OrderDataExposureLevel.MONITORING)
+                    except ImportError:
+                        # Fallback to regular serialization if exposure control not available
+                        event_data[key] = val.to_json()
+                else:
+                    event_data[key] = val.to_json()
         return event_data
 
     def _start_event_listeners(self):
