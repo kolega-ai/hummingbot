@@ -1,11 +1,13 @@
 import asyncio
 import time
+from contextlib import contextmanager
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
 from bidict import bidict
 
 import hummingbot.connector.derivative.dydx_v4_perpetual.dydx_v4_perpetual_constants as CONSTANTS
+from hummingbot.client.config.security import Security
 from hummingbot.connector.constants import s_decimal_0, s_decimal_NaN
 from hummingbot.connector.derivative.dydx_v4_perpetual import dydx_v4_perpetual_web_utils as web_utils
 from hummingbot.connector.derivative.dydx_v4_perpetual.data_sources.dydx_v4_data_source import DydxPerpetualV4Client
@@ -45,7 +47,33 @@ class DydxV4PerpetualDerivative(PerpetualDerivativePyBase):
             trading_required: bool = True,
             domain: str = CONSTANTS.DEFAULT_DOMAIN,
     ):
-        self._dydx_v4_perpetual_secret_phrase = dydx_v4_perpetual_secret_phrase
+        # SECURITY FIX: Encrypt mnemonic phrase immediately to prevent plaintext exposure
+        try:
+            if Security.secrets_manager is None:
+                # Fail closed for security - don't proceed without encryption capability
+                raise ValueError("Security manager not initialized - cannot securely store mnemonic phrase")
+            
+            # Encrypt the mnemonic phrase using the existing security infrastructure
+            self._encrypted_mnemonic = Security.secrets_manager.encrypt_secret_value(
+                "mnemonic_phrase", 
+                dydx_v4_perpetual_secret_phrase
+            )
+            
+            # Clear plaintext reference immediately (limited effectiveness in Python but better than nothing)
+            dydx_v4_perpetual_secret_phrase = 'x' * len(dydx_v4_perpetual_secret_phrase)
+            dydx_v4_perpetual_secret_phrase = None
+            
+        except Exception as e:
+            # Log error without exposing the mnemonic
+            self.logger().error(
+                f"Failed to encrypt mnemonic phrase: {type(e).__name__}",
+                exc_info=True
+            )
+            # Ensure plaintext is cleared even on error
+            if 'dydx_v4_perpetual_secret_phrase' in locals():
+                dydx_v4_perpetual_secret_phrase = None
+            raise ValueError("Failed to securely store mnemonic phrase") from e
+
         self._dydx_v4_perpetual_chain_address = dydx_v4_perpetual_chain_address
         self._trading_pairs = trading_pairs
         self._trading_required = trading_required
@@ -61,6 +89,41 @@ class DydxV4PerpetualDerivative(PerpetualDerivativePyBase):
         self.subaccount_id = 0
 
         super().__init__(balance_asset_limit, rate_limits_share_pct)
+
+    @contextmanager
+    def _decrypt_mnemonic_securely(self):
+        """
+        Context manager to decrypt mnemonic only when needed and minimize plaintext exposure.
+        
+        This ensures the mnemonic phrase is only decrypted when absolutely necessary
+        and attempts to clear the plaintext from memory as soon as possible.
+        """
+        decrypted_mnemonic = None
+        try:
+            if not hasattr(self, '_encrypted_mnemonic'):
+                raise ValueError("No encrypted mnemonic available")
+                
+            # Decrypt the mnemonic phrase
+            decrypted_mnemonic = Security.secrets_manager.decrypt_secret_value(
+                "mnemonic_phrase", 
+                self._encrypted_mnemonic
+            )
+            
+            yield decrypted_mnemonic
+            
+        except Exception as e:
+            # Log error without exposing sensitive data
+            self.logger().error(
+                f"Failed to decrypt mnemonic: {type(e).__name__}",
+                exc_info=True
+            )
+            raise ValueError("Failed to decrypt mnemonic phrase") from e
+        finally:
+            # Attempt to clear plaintext from memory
+            if decrypted_mnemonic is not None:
+                # Overwrite with dummy data (limited effectiveness in Python)
+                decrypted_mnemonic = 'x' * len(decrypted_mnemonic)
+                decrypted_mnemonic = None
 
     @property
     def name(self) -> str:
@@ -114,6 +177,36 @@ class DydxV4PerpetualDerivative(PerpetualDerivativePyBase):
     def funding_fee_poll_interval(self) -> int:
         return 120
 
+    def _sanitize_response_log(self, log_message: str) -> str:
+        """
+        Sanitize response log messages to remove potential sensitive data.
+        
+        This method helps prevent accidental exposure of sensitive information
+        like mnemonic phrases or private keys in error logs.
+        """
+        import re
+        
+        if not log_message:
+            return log_message
+            
+        # Create a copy to avoid modifying the original
+        sanitized = str(log_message)
+        
+        # Pattern to detect potential mnemonic phrases (12-24 word sequences)
+        # This is a conservative pattern that might catch legitimate text, but better safe than sorry
+        mnemonic_pattern = r'\b(?:[a-z]+\s+){11,23}[a-z]+\b'
+        sanitized = re.sub(mnemonic_pattern, '[POTENTIAL_MNEMONIC_REDACTED]', sanitized, flags=re.IGNORECASE)
+        
+        # Pattern to detect potential private keys (64 hex characters)
+        private_key_pattern = r'\b[0-9a-fA-F]{64}\b'
+        sanitized = re.sub(private_key_pattern, '[PRIVATE_KEY_REDACTED]', sanitized)
+        
+        # Pattern to detect potential addresses (common crypto address formats)
+        address_pattern = r'\b(0x[0-9a-fA-F]{40}|[13][a-km-zA-HJ-NP-Z1-9]{25,34}|dydx[0-9a-zA-Z]{39})\b'
+        sanitized = re.sub(address_pattern, '[ADDRESS_REDACTED]', sanitized)
+        
+        return sanitized
+
     def supported_order_types(self) -> List[OrderType]:
         return [OrderType.LIMIT, OrderType.LIMIT_MAKER, OrderType.MARKET]
 
@@ -166,14 +259,18 @@ class DydxV4PerpetualDerivative(PerpetualDerivativePyBase):
                     good_til_block_time=int(time.time()) + CONSTANTS.ORDER_EXPIRATION
                 )
                 if CONSTANTS.ACCOUNT_SEQUENCE_MISMATCH_ERROR in resp['raw_log']:
+                    # Sanitize log message to prevent potential sensitive data exposure
+                    sanitized_log = self._sanitize_response_log(resp['raw_log'])
                     self.logger().warning(
-                        f"Failed to cancel order {tracked_order.client_order_id} (retry {i + 1}), {resp['raw_log']}")
+                        f"Failed to cancel order {tracked_order.client_order_id} (retry {i + 1}), {sanitized_log}")
                     await asyncio.sleep(1)
                     continue
                 else:
                     break
         if resp["raw_log"] != "[]" and CONSTANTS.ERR_MSG_NO_ORDER_FOUND not in resp['raw_log']:
-            raise ValueError(f"Error sending the order cancel transaction ({resp['raw_log']})")
+            # Sanitize error message to prevent potential sensitive data exposure
+            sanitized_log = self._sanitize_response_log(resp['raw_log'])
+            raise ValueError(f"Error sending the order cancel transaction ({sanitized_log})")
         else:
             return True
 
@@ -289,13 +386,17 @@ class DydxV4PerpetualDerivative(PerpetualDerivativePyBase):
                         good_til_time_in_seconds=expiration,
                     )
                     if CONSTANTS.ACCOUNT_SEQUENCE_MISMATCH_ERROR in resp['raw_log']:
-                        self.logger().warning(f"Failed to submit order {order_id} (retry {i + 1}), {resp['raw_log']}")
+                        # Sanitize log message to prevent potential sensitive data exposure
+                        sanitized_log = self._sanitize_response_log(resp['raw_log'])
+                        self.logger().warning(f"Failed to submit order {order_id} (retry {i + 1}), {sanitized_log}")
                         await asyncio.sleep(1)
                         continue
                     else:
                         break
             if resp["raw_log"] != "[]" or resp["txhash"] in [None, ""]:
-                raise ValueError(f"Error sending the order creation transaction ({resp['raw_log']})")
+                # Sanitize error message to prevent potential sensitive data exposure
+                sanitized_log = self._sanitize_response_log(resp['raw_log'])
+                raise ValueError(f"Error sending the order creation transaction ({sanitized_log})")
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -696,11 +797,26 @@ class DydxV4PerpetualDerivative(PerpetualDerivativePyBase):
         )
 
     def _create_tx_client(self) -> DydxPerpetualV4Client:
-        return DydxPerpetualV4Client(
-            self._dydx_v4_perpetual_secret_phrase,
-            self._dydx_v4_perpetual_chain_address,
-            connector=self
-        )
+        """
+        Creates transaction client with secure mnemonic handling.
+        
+        The mnemonic phrase is decrypted only within this method's scope
+        and cleared from memory immediately after use.
+        """
+        try:
+            # Use context manager to minimize plaintext exposure
+            with self._decrypt_mnemonic_securely() as mnemonic_phrase:
+                tx_client = DydxPerpetualV4Client(
+                    mnemonic_phrase,
+                    self._dydx_v4_perpetual_chain_address,
+                    connector=self
+                )
+            return tx_client
+        except Exception as e:
+            # Ensure we don't leak sensitive data in error messages
+            sanitized_error = str(e).replace(self._dydx_v4_perpetual_chain_address, "[CHAIN_ADDRESS_REDACTED]")
+            self.logger().error(f"Failed to create transaction client: {sanitized_error}")
+            raise RuntimeError("Failed to create transaction client") from e
 
     def _create_order_book_data_source(self) -> DydxV4PerpetualAPIOrderBookDataSource:
         return DydxV4PerpetualAPIOrderBookDataSource(
