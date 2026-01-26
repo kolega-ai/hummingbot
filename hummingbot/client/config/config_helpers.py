@@ -232,13 +232,29 @@ class ClientConfigAdapter:
         self._hb_config.model_config["validate_assignment"] = True
 
     def _get_printable_value(self, attr: str, value: Any, secure: bool) -> str:
+        """
+        Convert a configuration value to a printable string representation.
+        
+        Security Note: SecretStr values are always masked to prevent accidental
+        exposure of sensitive data like API keys, regardless of the secure flag.
+        
+        Args:
+            attr: The attribute name
+            value: The value to convert to printable form
+            secure: Controls verbosity/detail level (does NOT expose secrets)
+            
+        Returns:
+            A string representation safe for printing/logging
+        """
         if isinstance(value, ClientConfigAdapter):
             if self._is_union(self.get_type(attr)):  # it is a union of modes
                 printable_value = value.hb_config.model_config["title"]
             else:  # it is a collection of settings stored in a submodule
                 printable_value = ""
-        elif isinstance(value, SecretStr) and not secure:
-            printable_value = value.get_secret_value()
+        elif isinstance(value, SecretStr):
+            # Always mask SecretStr values to prevent accidental exposure
+            # str(SecretStr) returns a masked representation like 'SecretStr('**********')'
+            printable_value = str(value)
         else:
             printable_value = str(value)
         return printable_value
