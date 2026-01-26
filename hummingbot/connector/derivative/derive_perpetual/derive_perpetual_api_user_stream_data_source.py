@@ -72,9 +72,34 @@ class DerivePerpetualAPIUserStreamDataSource(UserStreamTrackerDataSource):
         message = response.data
 
         if message["id"] == id:
+            # Check for explicit error field first (highest priority)
+            if "error" in message:
+                error_info = message.get("error")
+                error_msg = error_info if isinstance(error_info, str) else str(error_info)
+                self.logger().error(f"Authentication failed with error: {error_msg}")
+                raise IOError(f"Private websocket connection authentication failed: {error_msg}")
+            
+            # Check if result field exists
             if "result" not in message:
-                self.logger().error("Error authenticating the private websocket connection")
-                raise IOError("Private websocket connection authentication failed")
+                self.logger().error(f"Authentication response missing 'result' field: {message}")
+                raise IOError("Private websocket connection authentication failed: Missing 'result' field")
+            
+            # Validate result value - must be exactly "success"
+            result = message.get("result")
+            if result != "success":
+                # Log different types of failures for debugging
+                if result is None:
+                    self.logger().error("Authentication result is null")
+                    raise IOError("Private websocket connection authentication failed: Null result value")
+                elif isinstance(result, str):
+                    self.logger().error(f"Authentication failed with result: '{result}'")
+                    raise IOError(f"Private websocket connection authentication failed: Invalid result '{result}'")
+                else:
+                    self.logger().error(f"Authentication result has invalid type: {type(result).__name__} with value: {result}")
+                    raise IOError(f"Private websocket connection authentication failed: Invalid result type")
+            
+            # Authentication successful
+            self.logger().info("WebSocket authentication successful")
 
     async def _connected_websocket_assistant(self) -> WSAssistant:
         """
