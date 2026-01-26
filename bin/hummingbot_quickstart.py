@@ -77,11 +77,16 @@ def autofix_permissions(user_group_spec: str):
     project_home: str = os.path.realpath(os.path.join(__file__, "../../"))
 
     gateway_path: str = Path.home().joinpath(".hummingbot-gateway").as_posix()
+    
+    # Use shell=False and properly construct the command as a list to prevent command injection
     subprocess.run(
-        f"cd '{project_home}' && "
-        f"sudo chown -R {user_group_spec} conf/ data/ logs/ scripts/ {gateway_path}",
+        [
+            "sudo", "chown", "-R", user_group_spec, 
+            "conf/", "data/", "logs/", "scripts/", gateway_path
+        ],
+        cwd=project_home,
         capture_output=True,
-        shell=True
+        shell=False
     )
     os.setgid(gid)
     os.setuid(uid)
