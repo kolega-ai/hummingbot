@@ -355,28 +355,105 @@ class DerivePerpetualDerivative(PerpetualDerivativePyBase):
         pass
 
     async def _place_cancel(self, order_id: str, tracked_order: InFlightOrder):
-        oid = await tracked_order.get_exchange_order_id()
-        symbol = await self.exchange_symbol_associated_to_pair(trading_pair=tracked_order.trading_pair)
-        api_params = {
-            "instrument_name": symbol,
-            "order_id": oid,
-            "subaccount_id": int(self._sub_id)
-        }
-        cancel_result = await self._api_post(
-            path_url=CONSTANTS.CANCEL_ORDER_URL,
-            data=api_params,
-            is_auth_required=True)
+        """
+        Cancel an order with comprehensive error handling for critical financial operations.
+        
+        Args:
+            order_id: Client order ID
+            tracked_order: InFlightOrder object being cancelled
+            
+        Returns:
+            bool: True if cancellation successful or order already cancelled/not found, False otherwise
+            
+        Raises:
+            IOError: For unrecoverable API errors that require intervention
+        """
+        try:
+            oid = await tracked_order.get_exchange_order_id()
+            symbol = await self.exchange_symbol_associated_to_pair(trading_pair=tracked_order.trading_pair)
+            
+            api_params = {
+                "instrument_name": symbol,
+                "order_id": oid,
+                "subaccount_id": int(self._sub_id)
+            }
+            
+            self.logger().debug(f"Attempting to cancel order {order_id} (exchange_id: {oid}) for {symbol}")
+            
+            cancel_result = await self._api_post(
+                path_url=CONSTANTS.CANCEL_ORDER_URL,
+                data=api_params,
+                is_auth_required=True)
 
-        if "error" in cancel_result:
-            if 'Does not exist' in cancel_result['error']['message']:
-                self.logger().debug(f"The order {order_id} does not exist on DerivePerpetual s. "
-                                    f"No cancelation needed.")
-                await self._order_tracker.process_order_not_found(order_id)
-            raise IOError(f'{cancel_result["error"]["message"]}')
-        if "result" in cancel_result:
-            if cancel_result["result"]["order_status"] == "cancelled":
-                return True
-        return False
+            # Handle successful response
+            if "result" in cancel_result:
+                order_status = cancel_result["result"].get("order_status")
+                if order_status == "cancelled":
+                    self.logger().info(f"Order {order_id} successfully cancelled")
+                    return True
+                elif order_status in ["filled", "partially_filled"]:
+                    self.logger().info(f"Order {order_id} cannot be cancelled (status: {order_status})")
+                    return True  # Order is in a final state, cancellation not needed
+                else:
+                    self.logger().warning(f"Order {order_id} cancellation returned unexpected status: {order_status}")
+                    return False
+
+            # Handle error responses with specific error type handling
+            if "error" in cancel_result:
+                error_msg = cancel_result["error"].get("message", "Unknown error")
+                error_code = cancel_result["error"].get("code", "Unknown code")
+                
+                # Handle order not found - this is expected and should be treated as success
+                if any(phrase in error_msg.lower() for phrase in ['does not exist', 'not found', 'unknown order']):
+                    self.logger().debug(f"Order {order_id} does not exist on DerivePerpetual. No cancellation needed.")
+                    await self._order_tracker.process_order_not_found(order_id)
+                    return True  # Successfully handled - order already gone
+                
+                # Handle order already cancelled
+                if 'already cancelled' in error_msg.lower() or 'cancelled' in error_msg.lower():
+                    self.logger().debug(f"Order {order_id} is already cancelled")
+                    return True  # Successfully handled - order already cancelled
+                
+                # Handle order already filled
+                if any(phrase in error_msg.lower() for phrase in ['filled', 'executed', 'completed']):
+                    self.logger().info(f"Order {order_id} cannot be cancelled - already filled")
+                    return True  # Successfully handled - order filled
+                
+                # Handle rate limiting
+                if 'rate limit' in error_msg.lower() or 'too many requests' in error_msg.lower():
+                    self.logger().warning(f"Rate limit hit while cancelling order {order_id}: {error_msg}")
+                    raise IOError(f"Rate limit error cancelling order {order_id}: {error_msg}")
+                
+                # Handle authentication/permission errors
+                if any(phrase in error_msg.lower() for phrase in ['unauthorized', 'permission', 'forbidden', 'authentication']):
+                    self.logger().error(f"Authentication/permission error cancelling order {order_id}: {error_msg}")
+                    raise IOError(f"Authentication error cancelling order {order_id}: {error_msg}")
+                
+                # Handle insufficient balance/margin errors
+                if any(phrase in error_msg.lower() for phrase in ['insufficient', 'balance', 'margin']):
+                    self.logger().error(f"Insufficient balance/margin error cancelling order {order_id}: {error_msg}")
+                    raise IOError(f"Balance/margin error cancelling order {order_id}: {error_msg}")
+                
+                # Handle network/connectivity errors
+                if any(phrase in error_msg.lower() for phrase in ['network', 'connection', 'timeout', 'unreachable']):
+                    self.logger().error(f"Network error cancelling order {order_id}: {error_msg}")
+                    raise IOError(f"Network error cancelling order {order_id}: {error_msg}")
+                
+                # Handle unknown/unspecified errors
+                self.logger().error(f"Unhandled error cancelling order {order_id} (code: {error_code}): {error_msg}")
+                raise IOError(f"API error cancelling order {order_id}: {error_msg}")
+
+            # Handle unexpected response format
+            self.logger().error(f"Unexpected response format for order cancellation {order_id}: {cancel_result}")
+            return False
+            
+        except IOError:
+            # Re-raise IOErrors as they're already properly formatted
+            raise
+        except Exception as e:
+            # Handle any unexpected exceptions during the cancellation process
+            self.logger().error(f"Unexpected error during order cancellation for {order_id}: {str(e)}", exc_info=True)
+            raise IOError(f"Unexpected error cancelling order {order_id}: {str(e)}")
 
     # === Orders placing ===
 
