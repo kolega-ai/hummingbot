@@ -64,6 +64,10 @@ RUN apt-get update && \
     apt-get install -y sudo libusb-1.0 && \
     rm -rf /var/lib/apt/lists/*
 
+# Create hummingbot user and group
+RUN groupadd --gid 1000 hummingbot && \
+    useradd --uid 1000 --gid hummingbot --shell /bin/bash --create-home hummingbot
+
 # Create mount points
 RUN mkdir -p /home/hummingbot/conf /home/hummingbot/conf/connectors /home/hummingbot/conf/strategies /home/hummingbot/conf/controllers /home/hummingbot/conf/scripts /home/hummingbot/logs /home/hummingbot/data /home/hummingbot/certs /home/hummingbot/scripts /home/hummingbot/controllers
 
@@ -72,6 +76,12 @@ WORKDIR /home/hummingbot
 # Copy all build artifacts from builder image
 COPY --from=builder /opt/conda/ /opt/conda/
 COPY --from=builder /home/ /home/
+
+# Set ownership of the hummingbot directory to the hummingbot user
+RUN chown -R hummingbot:hummingbot /home/hummingbot /opt/conda
+
+# Switch to non-root user
+USER hummingbot
 
 # Setting bash as default shell because we have .bashrc with customized PATH (setting SHELL affects RUN, CMD and ENTRYPOINT, but not manual commands e.g. `docker run image COMMAND`!)
 SHELL [ "/bin/bash", "-lc" ]
