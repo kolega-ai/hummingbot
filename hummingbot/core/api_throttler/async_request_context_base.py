@@ -66,26 +66,39 @@ class AsyncRequestContextBase(ABC):
         raise NotImplementedError
 
     async def acquire(self):
+        """
+        Acquire permission to make a request, blocking if necessary until
+        capacity is available. This method ensures atomic check-and-update
+        to prevent race conditions.
+        """
         while True:
             async with self._lock:
+                # Clean up old entries first
                 self.flush()
 
+                # Check if we have capacity for this request
                 if self.within_capacity():
-                    break
+                    # CRITICAL: Update task logs immediately while holding the lock
+                    # This prevents race conditions where multiple requests could
+                    # pass the capacity check before any update the logs
+                    now = time.time()
+                    
+                    # Each related limit is represented as its own individual TaskLog
+                    # Log the acquired rate limit into the tasks log
+                    new_logs = [
+                        TaskLog(timestamp=now, rate_limit=self._rate_limit, weight=self._rate_limit.weight)
+                    ] + [
+                        # Log its related limits into the tasks log as individual tasks
+                        TaskLog(timestamp=now, rate_limit=limit, weight=weight)
+                        for limit, weight in self._related_limits
+                    ]
+                    self._task_logs.extend(new_logs)
+                    
+                    # Successfully acquired - exit immediately
+                    return
+            
+            # Only sleep if we didn't acquire capacity
             await asyncio.sleep(self._retry_interval)
-        async with self._lock:
-            now = time.time()
-            # Each related limit is represented as it own individual TaskLog
-
-            # Log the acquired rate limit into the tasks log
-            new_logs = [
-                TaskLog(timestamp=now, rate_limit=self._rate_limit, weight=self._rate_limit.weight)
-            ] + [
-                # Log its related limits into the tasks log as individual tasks
-                TaskLog(timestamp=now, rate_limit=limit, weight=weight)
-                for limit, weight in self._related_limits
-            ]
-            self._task_logs.extend(new_logs)
 
     async def __aenter__(self):
         await self.acquire()
